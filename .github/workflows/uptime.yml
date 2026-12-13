@@ -1,0 +1,95 @@
+name: Uptime
+
+# Checks OneNera's public endpoints every 5 minutes (GitHub may delay
+# scheduled runs by several minutes under load). A failure opens one issue
+# labelled `outage` and assigns UPTIME_ASSIGNEES, which is what sends the
+# email. Later runs comment only when the set of failing targets changes,
+# and the issue is closed when everything answers again.
+#
+# Targets live in the repository variable UPTIME_TARGETS, one per line:
+#   name|url|text the body must contain (optional)
+# so moving a hostname at cutover is a variable edit, not a commit.
+#
+# This repo is public on purpose: scheduled runs on a private repo would use
+# up the organisation's free Actions minutes and stop CI everywhere.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  actions: write
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check targets
+        id: check
+        env:
+          TARGETS: ${{ vars.UPTIME_TARGETS }}
+        run: |
+          set -u
+          failing=""
+          {
+            echo "| Target | Status | Time | Result |"
+            echo "|---|---|---|---|"
+          } > report.md
+          while IFS='|' read -r name url expect; do
+            [ -z "${name// }" ] && continue
+            code=$(curl -sS -L -m 20 --retry 2 --retry-delay 10 --retry-all-errors \
+              -A "onenera-uptime" -o body.txt -w '%{http_code} %{time_total}' "$url" 2>err.txt) || true
+            status=${code%% *}; secs=${code##* }
+            result=ok
+            if [[ ! "$status" =~ ^[23] ]]; then
+              result="HTTP ${status:-none} $(head -c 120 err.txt | tr '\n|' '  ')"
+            elif [ -n "${expect:-}" ] && ! grep -qF -- "$expect" body.txt; then
+              result="body missing \`$expect\`"
+            fi
+            echo "| $name | ${status:-none} | ${secs:-?}s | $result |" >> report.md
+            [ "$result" != ok ] && failing="${failing:+$failing,}$name"
+          done <<< "$TARGETS"
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          echo "failing=$failing" >> "$GITHUB_OUTPUT"
+
+      - name: Open, update or close the incident
+        env:
+          FAILING: ${{ steps.check.outputs.failing }}
+          ASSIGNEES: ${{ vars.UPTIME_ASSIGNEES }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -eu
+          gh label create outage --color B60205 --description "Endpoint down" 2>/dev/null || true
+          issue=$(gh issue list --label outage --state open --limit 1 --json number --jq '.[0].number // empty')
+          marker="<!-- failing: $FAILING -->"
+          if [ -n "$FAILING" ]; then
+            body=$(printf '%s\n\nFailing: **%s**\n\n%s\n\n[Run](%s)' "$marker" "$FAILING" "$(cat report.md)" "$RUN_URL")
+            if [ -z "$issue" ]; then
+              args=()
+              [ -n "$ASSIGNEES" ] && args+=(--assignee "$ASSIGNEES")
+              gh issue create --title "Down: $FAILING" --label outage --body "$body" "${args[@]}"
+            elif ! gh issue view "$issue" --json body --jq .body | grep -qF -- "$marker"; then
+              gh issue edit "$issue" --title "Down: $FAILING" --body "$body"
+              gh issue comment "$issue" --body "$(printf 'Failing now: **%s**\n\n%s\n\n[Run](%s)' "$FAILING" "$(cat report.md)" "$RUN_URL")"
+            fi
+          elif [ -n "$issue" ]; then
+            gh issue close "$issue" --comment "$(printf 'Recovered, all targets answer.\n\n%s\n\n[Run](%s)' "$(cat report.md)" "$RUN_URL")"
+          fi
+
+      # Public repos lose scheduled workflows after 60 days without
+      # activity; re-enabling through the API once a day prevents that.
+      - name: Keep the schedule alive
+        if: github.event_name == 'schedule'
+        run: |
+          [ "$(date -u +%H)" = "00" ] && [ "$(date -u +%M)" -lt 10 ] || exit 0
+          gh workflow enable uptime.yml
